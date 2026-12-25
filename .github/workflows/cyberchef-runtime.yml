@@ -1,0 +1,243 @@
+name: Build & Publish CyberChef Runtime
+
+on:
+  workflow_dispatch:
+    inputs:
+      classic_version:
+        description: "Classic <=11.0 CyberChef version"
+        required: true
+        default: "10.19.4"
+      latest_version:
+        description: "Latest >=11.1 CyberChef version"
+        required: true
+        default: "11.7.0"
+      release_tag:
+        description: "Dedicated prerelease tag (never overrides /releases/latest)"
+        required: true
+        default: "cyberchef-runtime"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-images:
+    name: Build CyberChef ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - channel: classic
+            version: ${{ inputs.classic_version || '10.19.4' }}
+            node_image: node:20-alpine
+            dialect: lte_11_0
+            dialect_label: "≤11.0"
+          - channel: latest
+            version: ${{ inputs.latest_version || '11.7.0' }}
+            node_image: node:24-alpine
+            dialect: gte_11_1
+            dialect_label: "≥11.1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve image metadata
+        id: meta
+        shell: bash
+        run: |
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          IMAGE="ghcr.io/${OWNER_LOWER}/trafficanalyzer-cyberchef-server"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${IMAGE}:${{ matrix.version }}" >> "$GITHUB_OUTPUT"
+          echo "channel_tag=${IMAGE}:${{ matrix.channel }}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: docker/cyberchef-server
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image_tag }}
+            ${{ steps.meta.outputs.channel_tag }}
+          build-args: |
+            NODE_IMAGE=${{ matrix.node_image }}
+            CYBERCHEF_VERSION=${{ matrix.version }}
+
+      - name: Export linux/amd64 offline Docker image archive (.tar.gz)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          docker pull --platform linux/amd64 "${{ steps.meta.outputs.image_tag }}"
+          ARCHIVE="artifacts/cyberchef-server-${{ matrix.version }}-linux-amd64.tar.gz"
+          docker save "${{ steps.meta.outputs.image_tag }}" | gzip -9 > "${ARCHIVE}"
+          ls -lh "${ARCHIVE}"
+
+      - name: Download matching CyberChef Web zip from gchq/CyberChef
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ matrix.version }}"
+          ZIP="artifacts/CyberChef_v${VER}.zip"
+          curl -fSL --retry 3 "https://github.com/gchq/CyberChef/releases/download/v${VER}/CyberChef_v${VER}.zip" -o "${ZIP}"
+          # Sanity-check the archive contains CyberChef HTML and assets/main.js
+          unzip -l "${ZIP}" | grep -q "assets/main.js"
+          ls -lh "${ZIP}"
+
+      - name: Write per-version artifact metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ matrix.version }}"
+          TAG="${{ inputs.release_tag || 'cyberchef-runtime' }}"
+          BASE_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}"
+          WEB_FILE="CyberChef_v${VER}.zip"
+          TAR_FILE="cyberchef-server-${VER}-linux-amd64.tar.gz"
+          WEB_SHA=$(sha256sum "artifacts/${WEB_FILE}" | awk '{print $1}')
+          WEB_SIZE=$(stat -c%s "artifacts/${WEB_FILE}")
+          TAR_SHA=$(sha256sum "artifacts/${TAR_FILE}" | awk '{print $1}')
+          TAR_SIZE=$(stat -c%s "artifacts/${TAR_FILE}")
+
+          python3 - <<PY
+          import json
+          profile = {
+              "id": "v${VER}",
+              "version": "${VER}",
+              "dialect": "${{ matrix.dialect }}",
+              "dialect_label": "${{ matrix.dialect_label }}",
+              "channel": "${{ matrix.channel }}",
+              "title": "${{ matrix.channel == 'latest' && format('新版推荐 (v{0})', matrix.version) || format('经典兼容版 (v{0})', matrix.version) }}",
+              "description": "${{ matrix.channel == 'latest' && '内置最新算子与 AES 从输入提取 IV（Node 24 运行时，默认 50MB 请求体上限）' || '与历史 10.x 配方完全一致，适合存量配方较多的环境（Node 20 运行时，默认 50MB 请求体上限）' }}",
+              "default": ${{ matrix.channel == 'latest' && 'True' || 'False' }},
+              "web": {
+                  "asset_name": "${WEB_FILE}",
+                  "url": "${BASE_URL}/${WEB_FILE}",
+                  "sha256": "${WEB_SHA}",
+                  "size_bytes": ${WEB_SIZE}
+              },
+              "docker": {
+                  "image": "${{ steps.meta.outputs.image_tag }}",
+                  "container_port": 3000,
+                  "default_body_limit": "50mb",
+                  "offline_assets": {
+                      "linux/amd64": {
+                          "asset_name": "${TAR_FILE}",
+                          "url": "${BASE_URL}/${TAR_FILE}",
+                          "sha256": "${TAR_SHA}",
+                          "size_bytes": ${TAR_SIZE}
+                      }
+                  }
+              }
+          }
+          with open("artifacts/profile-${{ matrix.channel }}.json", "w", encoding="utf-8") as f:
+              json.dump(profile, f, indent=2, ensure_ascii=False)
+          PY
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cyberchef-runtime-${{ matrix.channel }}
+          path: artifacts/*
+          retention-days: 7
+
+  publish-release:
+    name: Publish CyberChef Runtime Prerelease & Manifest
+    needs: build-images
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: collected
+          merge-multiple: true
+
+      - name: Generate cyberchef-manifest.json and SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.release_tag || 'cyberchef-runtime' }}"
+          python3 - <<PY
+          import datetime, json, pathlib
+
+          base = pathlib.Path("collected")
+          classic = json.loads((base / "profile-classic.json").read_text(encoding="utf-8"))
+          latest = json.loads((base / "profile-latest.json").read_text(encoding="utf-8"))
+
+          manifest = {
+              "schema_version": 1,
+              "updated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "release_tag": "${TAG}",
+              "profiles": [classic, latest]
+          }
+          (base / "cyberchef-manifest.json").write_text(
+              json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+              encoding="utf-8"
+          )
+          PY
+
+          (
+            cd collected
+            rm -f profile-classic.json profile-latest.json
+            sha256sum CyberChef_v*.zip cyberchef-server-*.tar.gz cyberchef-manifest.json > SHA256SUMS.txt
+          )
+          cat collected/cyberchef-manifest.json
+          cat collected/SHA256SUMS.txt
+
+      - name: Publish to dedicated prerelease (preserves /releases/latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.release_tag || 'cyberchef-runtime' }}"
+          CLASSIC="${{ inputs.classic_version || '10.19.4' }}"
+          LATEST="${{ inputs.latest_version || '11.7.0' }}"
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          NOTES=$(cat <<EOF
+          TrafficAnalyzer 预构建 CyberChef 运行时资源（本地网页包 + 在线/离线 Docker 镜像）。
+
+          > 本 Release 专门用于存放 CyberChef 运行时组件，标记为 Pre-release 以避免影响主程序自动更新检查。
+
+          ### 已配对版本
+          - **经典兼容版 (\`v${CLASSIC}\`, \`≤11.0\`)**：\`ghcr.io/${OWNER_LOWER}/trafficanalyzer-cyberchef-server:${CLASSIC}\` + \`CyberChef_v${CLASSIC}.zip\` + 离线镜像 \`cyberchef-server-${CLASSIC}-linux-amd64.tar.gz\`
+          - **新版推荐 (\`v${LATEST}\`, \`≥11.1\`)**：\`ghcr.io/${OWNER_LOWER}/trafficanalyzer-cyberchef-server:${LATEST}\` + \`CyberChef_v${LATEST}.zip\` + 离线镜像 \`cyberchef-server-${LATEST}-linux-amd64.tar.gz\`
+
+          ### 离线导入示例
+          \`\`\`bash
+          docker load -i cyberchef-server-${LATEST}-linux-amd64.tar.gz
+          docker run -d --name trafficanalyzer-cyberchef --restart unless-stopped \\
+            --label managed-by=trafficanalyzer-cyberchef --label cyberchef-version=${LATEST} \\
+            -p 127.0.0.1:3000:3000 -e BODY_LIMIT=50mb -m 1g \\
+            ghcr.io/${OWNER_LOWER}/trafficanalyzer-cyberchef-server:${LATEST}
+          \`\`\`
+          EOF
+          )
+
+          if gh release view "${TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --repo "${{ github.repository }}" \
+              --title "CyberChef Runtime (v${CLASSIC} / v${LATEST})" \
+              --notes "${NOTES}" \
+              --prerelease
+          else
+            gh release create "${TAG}" --repo "${{ github.repository }}" \
+              --title "CyberChef Runtime (v${CLASSIC} / v${LATEST})" \
+              --notes "${NOTES}" \
+              --prerelease
+          fi
+
+          gh release upload "${TAG}" collected/* --repo "${{ github.repository }}" --clobber
