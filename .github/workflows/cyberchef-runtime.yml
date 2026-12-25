@@ -89,14 +89,55 @@ jobs:
           ls -lh "${ARCHIVE}"
 
       - name: Download matching CyberChef Web zip from gchq/CyberChef
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ matrix.version }}
         shell: bash
         run: |
           set -euo pipefail
-          VER="${{ matrix.version }}"
+          mkdir -p artifacts
           ZIP="artifacts/CyberChef_v${VER}.zip"
-          curl -fSL --retry 3 "https://github.com/gchq/CyberChef/releases/download/v${VER}/CyberChef_v${VER}.zip" -o "${ZIP}"
-          # Sanity-check the archive contains CyberChef HTML and assets/main.js
-          unzip -l "${ZIP}" | grep -q "assets/main.js"
+          RELEASE_JSON="/tmp/cyberchef-release-${VER}.json"
+          gh api "repos/gchq/CyberChef/releases/tags/v${VER}" > "${RELEASE_JSON}"
+          ASSET_URL=$(python3 - "${RELEASE_JSON}" "${VER}" <<'PY'
+          import json, re, sys
+
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              release = json.load(f)
+          ver = sys.argv[2]
+          assets = release.get("assets") or []
+
+          exact = f"CyberChef_v{ver}.zip"
+          picked = next((a for a in assets if a.get("name") == exact), None)
+          if picked is None:
+              picked = next((a for a in assets if re.match(r"^CyberChef_.*\.zip$", a.get("name", ""))), None)
+          if picked is None:
+              picked = next((a for a in assets if a.get("name", "").endswith(".zip")), None)
+          if picked is None or not picked.get("browser_download_url"):
+              names = [a.get("name") for a in assets]
+              sys.stderr.write(f"No CyberChef .zip asset found in gchq/CyberChef release v{ver}; assets={names}\n")
+              sys.exit(1)
+
+          name = picked["name"]
+          url = picked["browser_download_url"]
+          sys.stderr.write(f"Resolved upstream asset: {name} -> {url}\n")
+          print(url)
+          PY
+          )
+          rm -f "${RELEASE_JSON}"
+          curl -fSL --retry 3 "${ASSET_URL}" -o "${ZIP}"
+          # Sanity-check the archive contains assets/main.js (avoid SIGPIPE under pipefail)
+          python3 - "${ZIP}" <<'PY'
+          import sys, zipfile
+
+          path = sys.argv[1]
+          with zipfile.ZipFile(path) as zf:
+              names = zf.namelist()
+              if not any(n.endswith("assets/main.js") for n in names):
+                  sys.stderr.write(f"Archive {path} does not contain assets/main.js\n")
+                  sys.exit(1)
+              print(f"Verified {path} ({len(names)} entries)")
+          PY
           ls -lh "${ZIP}"
 
       - name: Write per-version artifact metadata
@@ -235,6 +276,7 @@ jobs:
               --prerelease
           else
             gh release create "${TAG}" --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
               --title "CyberChef Runtime (v${CLASSIC} / v${LATEST})" \
               --notes "${NOTES}" \
               --prerelease
