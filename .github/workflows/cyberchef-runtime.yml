@@ -201,9 +201,10 @@ jobs:
     needs: build-images
     runs-on: ubuntu-latest
     steps:
-      - name: Download all artifacts
+      - name: Download runtime artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: cyberchef-runtime-*
           path: collected
           merge-multiple: true
 
@@ -249,7 +250,7 @@ jobs:
           CLASSIC="${{ inputs.classic_version || '10.19.4' }}"
           LATEST="${{ inputs.latest_version || '11.7.0' }}"
           OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          NOTES=$(cat <<EOF
+          cat <<EOF > /tmp/release-notes.md
           TrafficAnalyzer 预构建 CyberChef 运行时资源（本地网页包 + 在线/离线 Docker 镜像）。
 
           > 本 Release 专门用于存放 CyberChef 运行时组件，标记为 Pre-release 以避免影响主程序自动更新检查。
@@ -267,19 +268,23 @@ jobs:
             ghcr.io/${OWNER_LOWER}/trafficanalyzer-cyberchef-server:${LATEST}
           \`\`\`
           EOF
-          )
 
           if gh release view "${TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release edit "${TAG}" --repo "${{ github.repository }}" \
               --title "CyberChef Runtime (v${CLASSIC} / v${LATEST})" \
-              --notes "${NOTES}" \
+              --notes-file /tmp/release-notes.md \
               --prerelease
           else
             gh release create "${TAG}" --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
               --title "CyberChef Runtime (v${CLASSIC} / v${LATEST})" \
-              --notes "${NOTES}" \
+              --notes-file /tmp/release-notes.md \
               --prerelease
           fi
 
-          gh release upload "${TAG}" collected/* --repo "${{ github.repository }}" --clobber
+          gh release upload "${TAG}" \
+            collected/CyberChef_v*.zip \
+            collected/cyberchef-server-*.tar.gz \
+            collected/cyberchef-manifest.json \
+            collected/SHA256SUMS.txt \
+            --repo "${{ github.repository }}" --clobber
